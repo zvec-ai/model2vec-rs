@@ -3,6 +3,7 @@ use half::{f16, slice::HalfFloatSliceExt};
 #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
 use hf_hub::api::sync::{Api, ApiBuilder, ApiRepo};
 use safetensors::{SafeTensors, tensor::Dtype};
+use serde::Serialize;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::{
@@ -11,7 +12,7 @@ use std::{
     sync::Arc,
 };
 use tokenizers::{
-    Tokenizer,
+    Model, Tokenizer,
     models::ModelWrapper,
     parallelism::{MaybeParallelRefIterator, MaybeParallelRefMutIterator},
 };
@@ -341,13 +342,39 @@ pub(crate) fn median_token_length<'a>(tokens: impl Iterator<Item = &'a str>) -> 
 
 /// Compute median token length, unk_token_id and one past the largest token ID from tokenizer.
 fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usize)> {
-    let vocab = tokenizer.get_vocab(false);
-    let median_token_length = median_token_length(tokenizer.get_vocab(true).keys().map(String::as_str));
-    let id_bound = vocab
-        .values()
-        .chain(tokenizer.get_added_vocabulary().get_added_tokens_decoder().keys())
+    let model = tokenizer.get_model();
+    let added = tokenizer.get_added_vocabulary();
+    let extra_tokens = added
+        .get_vocab()
+        .keys()
+        .filter(|s| model.token_to_id(s).is_none())
+        .map(String::as_str);
+    let (median_token_length, base_bound) = match model {
+        ModelWrapper::Unigram(unigram) => {
+            // Unigram IDs are positions. Duplicate pieces map to their last position.
+            let pieces = unigram.iter().enumerate().filter_map(|(id, (piece, _))| {
+                (unigram.token_to_id(piece) == Some(id as u32)).then_some(piece.as_str())
+            });
+            (
+                median_token_length(pieces.chain(extra_tokens)),
+                unigram.get_vocab_size(),
+            )
+        }
+        _ => {
+            let vocab = model.get_vocab();
+            let bound = vocab.values().max().map_or(0, |&id| id as usize + 1);
+            (
+                median_token_length(vocab.keys().map(String::as_str).chain(extra_tokens)),
+                bound,
+            )
+        }
+    };
+    let added_bound = added
+        .get_added_tokens_decoder()
+        .keys()
         .max()
         .map_or(0, |&id| id as usize + 1);
+    let id_bound = base_bound.max(added_bound);
 
     let lookup = |tok: &str| {
         tokenizer
@@ -359,12 +386,10 @@ fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usiz
         ModelWrapper::BPE(model) => model.unk_token.as_deref().map(lookup).transpose()?,
         ModelWrapper::WordPiece(model) => Some(lookup(&model.unk_token)?),
         ModelWrapper::WordLevel(model) => Some(lookup(&model.unk_token)?),
-        // `tokenizers` keeps Unigram's `unk_id` private, so read it from the serialized model.
-        ModelWrapper::Unigram(model) => serde_json::to_value(model)
-            .context("failed to serialize unigram model")?
-            .get("unk_id")
-            .and_then(Value::as_u64)
-            .map(|id| id as usize),
+        // `tokenizers` keeps Unigram's `unk_id` private, so read just that serialized field.
+        ModelWrapper::Unigram(model) => model
+            .serialize(crate::unigram_metadata::UnigramUnkId::default())
+            .context("failed to read unigram unk_id")?,
     };
 
     Ok((median_token_length, unk_token_id, id_bound))
@@ -1511,6 +1536,22 @@ mod tests {
         assert_eq!(super::median_token_length(["a", "abcd"].into_iter()), 2);
         assert_eq!(super::median_token_length(["日本", "語", "日本語"].into_iter()), 2);
         assert_eq!(super::median_token_length(std::iter::empty()), 1);
+    }
+
+    #[test]
+    fn unigram_metadata_counts_distinct_pieces_and_preserves_unk_id() {
+        use tokenizers::{AddedToken, models::unigram::Unigram};
+
+        for unk_id in [None, Some(0), Some(2)] {
+            let pieces = ["a", "a", "未知", "三四五六", "三四五六"];
+            let model = Unigram::from(pieces.map(|s| (s.to_owned(), 0.0)).into(), unk_id, false).unwrap();
+            let mut tokenizer = Tokenizer::new(model);
+            for piece in ["未知", "长长长长长长"] {
+                tokenizer.add_tokens(&[AddedToken::from(piece, false)]);
+            }
+            // Unique lengths are 1, 2, 4, 6. The added piece gets ID 5.
+            assert_eq!(super::compute_metadata(&tokenizer).unwrap(), (3, unk_id, 6));
+        }
     }
 
     #[test]
