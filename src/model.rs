@@ -215,17 +215,19 @@ impl LoadedTokenizer {
     #[inline(always)]
     fn with_ids<R>(&self, text: &str, max_length: Option<usize>, f: impl FnOnce(&[u32]) -> R) -> R {
         let text = max_length.map_or(text, |max_tok| self.truncate_str(text, max_tok));
+        self.try_with_raw_ids(text, f).expect("tokenization failed")
+    }
+
+    #[inline(always)]
+    fn try_with_raw_ids<R>(&self, text: &str, f: impl FnOnce(&[u32]) -> R) -> tokenizers::Result<R> {
         match self.backend_for(text) {
-            Tokenization::WordPiece(ft) => TOKEN_IDS.with_borrow_mut(|ids| {
+            Tokenization::WordPiece(ft) => Ok(TOKEN_IDS.with_borrow_mut(|ids| {
                 ids.clear();
                 ft.encode_ids_into(text, ids);
                 f(ids)
-            }),
-            Tokenization::Unigram(tokenizer, fu) => f(&fu.encode_ids(tokenizer, text).expect("tokenization failed")),
-            Tokenization::Crate(tokenizer) => f(tokenizer
-                .encode_fast(text, false)
-                .expect("tokenization failed")
-                .get_ids()),
+            })),
+            Tokenization::Unigram(tokenizer, fu) => Ok(f(&fu.encode_ids(tokenizer, text)?)),
+            Tokenization::Crate(tokenizer) => Ok(f(tokenizer.encode_fast(text, false)?.get_ids())),
         }
     }
 
@@ -319,6 +321,15 @@ impl StaticTokenizer {
         let mut ids = Vec::new();
         self.inner.tokenize_into(text, max_length, &mut ids);
         ids
+    }
+
+    /// Tokenize the full text before Model2Vec filtering. Retains unknown IDs and
+    /// literal special tokens, without adding special tokens, padding, or truncation.
+    /// Consumers with their own pooling policy can apply their limit to these IDs.
+    pub fn tokenize_raw(&self, text: &str) -> Result<Vec<u32>> {
+        self.inner
+            .try_with_raw_ids(text, <[u32]>::to_vec)
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Token IDs of many texts, concatenated, and the offsets of each text in them:
