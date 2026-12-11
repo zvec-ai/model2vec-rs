@@ -287,6 +287,11 @@ const TOKENIZE_CHUNK: usize = 64;
 /// but special tokens written in the text itself are kept as their IDs. Only
 /// the unk token is removed.
 ///
+/// Enable the `guarded-wordpiece` Cargo feature to accelerate eligible ASCII
+/// inputs for BERT WordPiece pipelines such as Potion Code. The first eligible
+/// request builds an extra trie shared by all clones. Unicode, control characters
+/// and possible matches for the guarded special token use the original tokenizer.
+///
 /// Clones share the tokenizer instead of copying it.
 #[derive(Debug, Clone)]
 pub struct StaticTokenizer {
