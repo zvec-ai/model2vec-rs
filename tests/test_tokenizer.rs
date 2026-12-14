@@ -17,6 +17,28 @@ fn texts() -> Vec<String> {
 }
 
 #[test]
+fn raw_ids_preserve_unknowns_and_the_full_input() {
+    let original = Tokenizer::from_file(TOKENIZER).unwrap();
+    let tokenizer = StaticTokenizer::from_tokenizer(original.clone()).unwrap();
+    let unk = tokenizer.unk_token_id().unwrap() as u32;
+    let text = format!("{}[UNK] hello [PAD] {}", " ".repeat(4096), "world ".repeat(1024));
+    let mut reference = original;
+    reference.with_truncation(None).unwrap().with_padding(None);
+    let ids = tokenizer.tokenize_raw(&text).unwrap();
+    assert_eq!(ids, reference.encode_fast(text.as_str(), false).unwrap().get_ids());
+    assert_eq!(ids[0], unk);
+    assert!(ids.len() > 1024);
+    assert!(tokenizer.tokenize_raw("").unwrap().is_empty());
+}
+
+#[test]
+fn raw_ids_return_fallback_tokenizer_errors() {
+    let model = Unigram::from(vec![("a".to_string(), 0.0)], None, false).unwrap();
+    let tokenizer = StaticTokenizer::from_tokenizer(Tokenizer::new(model)).unwrap();
+    assert!(tokenizer.tokenize_raw("unknown").is_err());
+}
+
+#[test]
 fn tokenize_flat_matches_tokenize() {
     let tokenizer = StaticTokenizer::from_file(TOKENIZER).unwrap();
     let texts = texts();

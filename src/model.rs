@@ -3,15 +3,16 @@ use half::{f16, slice::HalfFloatSliceExt};
 #[cfg(all(feature = "hf-hub", not(feature = "local-only")))]
 use hf_hub::api::sync::{Api, ApiBuilder, ApiRepo};
 use safetensors::{SafeTensors, tensor::Dtype};
+use serde::Serialize;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokenizers::{
-    Tokenizer,
+    Model, Tokenizer,
     models::ModelWrapper,
     parallelism::{MaybeParallelRefIterator, MaybeParallelRefMutIterator},
 };
@@ -105,21 +106,69 @@ enum Tokenization {
 #[derive(Debug, Clone)]
 struct LoadedTokenizer {
     tokenization: Tokenization,
+    guarded: Option<Arc<GuardedWordPiece>>,
     median_token_length: usize,
     unk_token_id: Option<usize>,
     /// One past the largest token ID the tokenizer can produce.
     id_bound: usize,
 }
 
+#[derive(Debug, Clone)]
+struct GuardedWordPiece {
+    token_id: u32,
+    token: String,
+    fast: OnceLock<Option<Tokenization>>,
+}
+
 impl LoadedTokenizer {
+    fn backend_for(&self, text: &str) -> &Tokenization {
+        if cfg!(feature = "guarded-wordpiece")
+            && let (Some(guard), Tokenization::Crate(tokenizer)) = (&self.guarded, &self.tokenization)
+        {
+            let token = guard.token.as_bytes();
+            // For printable ASCII and layout whitespace, BERT normalization
+            // can only fold case or replace whitespace. Removed controls or
+            // Unicode normalization could otherwise create a match.
+            if !text
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+                || text.match_indices('[').any(|(i, _)| {
+                    text.as_bytes()[i..]
+                        .get(..token.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(token))
+                })
+            {
+                return &self.tokenization;
+            }
+            return guard
+                .fast
+                .get_or_init(|| {
+                    FastWordPiece::build_from_tokenizer(tokenizer, Some(guard.token_id)).map(Tokenization::WordPiece)
+                })
+                .as_ref()
+                .unwrap_or(&self.tokenization);
+        }
+        &self.tokenization
+    }
+
     fn from_tokenizer(mut tokenizer: Tokenizer) -> Result<Self> {
         tokenizer
             .with_truncation(None)
             .map_err(|e| anyhow!("failed to disable truncation: {e}"))?;
         tokenizer.with_padding(None);
         let (median_token_length, unk_token_id, id_bound) = compute_metadata(&tokenizer)?;
+        let mut guarded = None;
         let tokenization = if let Some(ft) = FastWordPiece::from_tokenizer(&tokenizer) {
             Tokenization::WordPiece(ft)
+        } else if cfg!(feature = "guarded-wordpiece")
+            && let Some((token_id, token)) = FastWordPiece::guarded_token(&tokenizer)
+        {
+            guarded = Some(Arc::new(GuardedWordPiece {
+                token_id,
+                token: token.to_owned(),
+                fast: OnceLock::new(),
+            }));
+            Tokenization::Crate(tokenizer)
         } else if let Some(fu) = FastUnigram::from_tokenizer(&tokenizer, unk_token_id) {
             Tokenization::Unigram(tokenizer, fu)
         } else {
@@ -127,6 +176,7 @@ impl LoadedTokenizer {
         };
         Ok(Self {
             tokenization,
+            guarded,
             median_token_length,
             unk_token_id,
             id_bound,
@@ -141,6 +191,7 @@ impl LoadedTokenizer {
                 unk_token_id: ft.unk_id().map(|id| id as usize),
                 id_bound: ft.id_bound(),
                 tokenization: Tokenization::WordPiece(ft),
+                guarded: None,
                 median_token_length,
             });
         }
@@ -164,17 +215,19 @@ impl LoadedTokenizer {
     #[inline(always)]
     fn with_ids<R>(&self, text: &str, max_length: Option<usize>, f: impl FnOnce(&[u32]) -> R) -> R {
         let text = max_length.map_or(text, |max_tok| self.truncate_str(text, max_tok));
-        match &self.tokenization {
-            Tokenization::WordPiece(ft) => TOKEN_IDS.with_borrow_mut(|ids| {
+        self.try_with_raw_ids(text, f).expect("tokenization failed")
+    }
+
+    #[inline(always)]
+    fn try_with_raw_ids<R>(&self, text: &str, f: impl FnOnce(&[u32]) -> R) -> tokenizers::Result<R> {
+        match self.backend_for(text) {
+            Tokenization::WordPiece(ft) => Ok(TOKEN_IDS.with_borrow_mut(|ids| {
                 ids.clear();
                 ft.encode_ids_into(text, ids);
                 f(ids)
-            }),
-            Tokenization::Unigram(tokenizer, fu) => f(&fu.encode_ids(tokenizer, text).expect("tokenization failed")),
-            Tokenization::Crate(tokenizer) => f(tokenizer
-                .encode_fast(text, false)
-                .expect("tokenization failed")
-                .get_ids()),
+            })),
+            Tokenization::Unigram(tokenizer, fu) => Ok(f(&fu.encode_ids(tokenizer, text)?)),
+            Tokenization::Crate(tokenizer) => Ok(f(tokenizer.encode_fast(text, false)?.get_ids())),
         }
     }
 
@@ -198,6 +251,8 @@ impl LoadedTokenizer {
 pub enum TokenizerBackend {
     /// The custom WordPiece tokenizer, which keeps no `tokenizers::Tokenizer`.
     WordPiece,
+    /// The optional WordPiece path for eligible inputs, with the original tokenizer as fallback.
+    GuardedWordPiece,
     /// The custom Unigram model, on top of the `tokenizers` crate's pre-processing.
     Unigram,
     /// The `tokenizers` crate, for pipelines neither custom tokenizer reproduces.
@@ -205,10 +260,11 @@ pub enum TokenizerBackend {
 }
 
 impl TokenizerBackend {
-    /// The backend's name: `"wordpiece"`, `"unigram"` or `"tokenizers"`.
+    /// The stable lowercase name of the tokenizer backend.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WordPiece => "wordpiece",
+            Self::GuardedWordPiece => "guarded-wordpiece",
             Self::Unigram => "unigram",
             Self::Tokenizers => "tokenizers",
         }
@@ -230,6 +286,11 @@ const TOKENIZE_CHUNK: usize = 64;
 /// Special tokens such as `[CLS]` and `[SEP]` are not added around the text,
 /// but special tokens written in the text itself are kept as their IDs. Only
 /// the unk token is removed.
+///
+/// Enable the `guarded-wordpiece` Cargo feature to accelerate eligible ASCII
+/// inputs for BERT WordPiece pipelines such as Potion Code. The first eligible
+/// request builds an extra trie shared by all clones. Unicode, control characters
+/// and possible matches for the guarded special token use the original tokenizer.
 ///
 /// Clones share the tokenizer instead of copying it.
 #[derive(Debug, Clone)]
@@ -265,6 +326,15 @@ impl StaticTokenizer {
         let mut ids = Vec::new();
         self.inner.tokenize_into(text, max_length, &mut ids);
         ids
+    }
+
+    /// Tokenize the full text before Model2Vec filtering. Retains unknown IDs and
+    /// literal special tokens, without adding special tokens, padding, or truncation.
+    /// Consumers with their own pooling policy can apply their limit to these IDs.
+    pub fn tokenize_raw(&self, text: &str) -> Result<Vec<u32>> {
+        self.inner
+            .try_with_raw_ids(text, <[u32]>::to_vec)
+            .map_err(|err| anyhow!("{err}"))
     }
 
     /// Token IDs of many texts, concatenated, and the offsets of each text in them:
@@ -318,6 +388,9 @@ impl StaticTokenizer {
 
     /// Which implementation this tokenizer tokenizes with.
     pub fn backend(&self) -> TokenizerBackend {
+        if self.inner.guarded.is_some() {
+            return TokenizerBackend::GuardedWordPiece;
+        }
         match self.inner.tokenization {
             Tokenization::WordPiece(_) => TokenizerBackend::WordPiece,
             Tokenization::Unigram(..) => TokenizerBackend::Unigram,
@@ -341,13 +414,39 @@ pub(crate) fn median_token_length<'a>(tokens: impl Iterator<Item = &'a str>) -> 
 
 /// Compute median token length, unk_token_id and one past the largest token ID from tokenizer.
 fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usize)> {
-    let vocab = tokenizer.get_vocab(false);
-    let median_token_length = median_token_length(tokenizer.get_vocab(true).keys().map(String::as_str));
-    let id_bound = vocab
-        .values()
-        .chain(tokenizer.get_added_vocabulary().get_added_tokens_decoder().keys())
+    let model = tokenizer.get_model();
+    let added = tokenizer.get_added_vocabulary();
+    let extra_tokens = added
+        .get_vocab()
+        .keys()
+        .filter(|s| model.token_to_id(s).is_none())
+        .map(String::as_str);
+    let (median_token_length, base_bound) = match model {
+        ModelWrapper::Unigram(unigram) => {
+            // Unigram IDs are positions. Duplicate pieces map to their last position.
+            let pieces = unigram.iter().enumerate().filter_map(|(id, (piece, _))| {
+                (unigram.token_to_id(piece) == Some(id as u32)).then_some(piece.as_str())
+            });
+            (
+                median_token_length(pieces.chain(extra_tokens)),
+                unigram.get_vocab_size(),
+            )
+        }
+        _ => {
+            let vocab = model.get_vocab();
+            let bound = vocab.values().max().map_or(0, |&id| id as usize + 1);
+            (
+                median_token_length(vocab.keys().map(String::as_str).chain(extra_tokens)),
+                bound,
+            )
+        }
+    };
+    let added_bound = added
+        .get_added_tokens_decoder()
+        .keys()
         .max()
         .map_or(0, |&id| id as usize + 1);
+    let id_bound = base_bound.max(added_bound);
 
     let lookup = |tok: &str| {
         tokenizer
@@ -359,12 +458,10 @@ fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>, usiz
         ModelWrapper::BPE(model) => model.unk_token.as_deref().map(lookup).transpose()?,
         ModelWrapper::WordPiece(model) => Some(lookup(&model.unk_token)?),
         ModelWrapper::WordLevel(model) => Some(lookup(&model.unk_token)?),
-        // `tokenizers` keeps Unigram's `unk_id` private, so read it from the serialized model.
-        ModelWrapper::Unigram(model) => serde_json::to_value(model)
-            .context("failed to serialize unigram model")?
-            .get("unk_id")
-            .and_then(Value::as_u64)
-            .map(|id| id as usize),
+        // `tokenizers` keeps Unigram's `unk_id` private, so read just that serialized field.
+        ModelWrapper::Unigram(model) => model
+            .serialize(crate::unigram_metadata::UnigramUnkId::default())
+            .context("failed to read unigram unk_id")?,
     };
 
     Ok((median_token_length, unk_token_id, id_bound))
@@ -1514,6 +1611,22 @@ mod tests {
     }
 
     #[test]
+    fn unigram_metadata_counts_distinct_pieces_and_preserves_unk_id() {
+        use tokenizers::{AddedToken, models::unigram::Unigram};
+
+        for unk_id in [None, Some(0), Some(2)] {
+            let pieces = ["a", "a", "未知", "三四五六", "三四五六"];
+            let model = Unigram::from(pieces.map(|s| (s.to_owned(), 0.0)).into(), unk_id, false).unwrap();
+            let mut tokenizer = Tokenizer::new(model);
+            for piece in ["未知", "长长长长长长"] {
+                tokenizer.add_tokens(&[AddedToken::from(piece, false)]);
+            }
+            // Unique lengths are 1, 2, 4, 6. The added piece gets ID 5.
+            assert_eq!(super::compute_metadata(&tokenizer).unwrap(), (3, unk_id, 6));
+        }
+    }
+
+    #[test]
     fn decode_token_mapping_supports_i32_and_i64() {
         let i32_raw = [1i32, 2, 3]
             .into_iter()
@@ -1703,6 +1816,67 @@ mod tests {
         assert!(matches!(&inner.embeddings, Embeddings::I8(Storage::Owned(_))));
         assert_eq!(inner.row_scales.as_ref().map(Vec::len), Some(rows));
         assert_eq!(inner.weights.is_none(), inner.token_mapping.is_none());
+    }
+
+    #[cfg(feature = "guarded-wordpiece")]
+    #[test]
+    fn guarded_wordpiece_matches_full_tokenizer_and_preserves_special_tokens() {
+        let mut config: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/test-model-float32/tokenizer.json")).unwrap();
+        for flag in ["normalized", "single_word", "lstrip", "rstrip"] {
+            config["added_tokens"][0][flag] = true.into();
+        }
+        let with_processor = super::LoadedTokenizer::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(with_processor.guarded.is_none());
+        config["post_processor"] = serde_json::Value::Null;
+        let bytes = serde_json::to_vec(&config).unwrap();
+        let reference = Tokenizer::from_bytes(&bytes).unwrap();
+        let loaded = super::LoadedTokenizer::from_bytes(&bytes).unwrap();
+        let guard = loaded.guarded.as_ref().unwrap();
+        for text in ["中文查询", "  [pAd]  ", "[P\0AD]"] {
+            assert!(matches!(loaded.backend_for(text), Tokenization::Crate(_)));
+            assert!(guard.fast.get().is_none());
+        }
+        // Concurrent first requests must all see the same initialized tokenizer.
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let requests: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        loaded.backend_for("let item = xs[i];")
+                    })
+                })
+                .collect();
+            let backends: Vec<_> = requests.into_iter().map(|request| request.join().unwrap()).collect();
+            let cached = guard.fast.get().unwrap().as_ref().unwrap();
+            assert!(matches!(cached, Tokenization::WordPiece(_)));
+            assert!(backends.iter().all(|backend| std::ptr::eq(*backend, cached)));
+        });
+        for (text, fast) in [
+            ("let item = xs[i];", true),
+            ("[UNK] [CLS] [SEP]", true),
+            ("fn\n\tmain()", true),
+            ("  [pAd]  ", false),
+            ("x[PAD]y", false),
+            ("[P\0AD]", false),
+            ("[PÁD]", false),
+            ("你好 world", false),
+            ("[UNK][pad][UNK]", false),
+        ] {
+            let expected = reference.encode_fast(text, false).unwrap();
+            let backend = loaded.backend_for(text);
+            assert_eq!(matches!(backend, Tokenization::WordPiece(_)), fast, "{text:?}");
+            let ids = match backend {
+                Tokenization::WordPiece(ft) => ft.encode_ids(text),
+                Tokenization::Crate(tok) => tok.encode_fast(text, false).unwrap().get_ids().to_vec(),
+                Tokenization::Unigram(..) => unreachable!(),
+            };
+            assert_eq!(ids, expected.get_ids(), "{text:?}");
+        }
+        config["added_tokens"][1]["lstrip"] = true.into();
+        let multiple = super::LoadedTokenizer::from_bytes(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(matches!(multiple.backend_for("hello"), Tokenization::Crate(_)));
     }
 
     #[test]

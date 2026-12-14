@@ -21,7 +21,10 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokenizers::{
-    Tokenizer, models::ModelWrapper, normalizers::NormalizerWrapper, pre_tokenizers::PreTokenizerWrapper,
+    Tokenizer,
+    models::{ModelWrapper, wordpiece::WordPiece},
+    normalizers::{BertNormalizer, NormalizerWrapper},
+    pre_tokenizers::PreTokenizerWrapper,
 };
 use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::UnicodeNormalization;
@@ -127,6 +130,32 @@ impl FastWordPiece {
     /// Build from a loaded tokenizer, or `None` if it is not the
     /// BertNormalizer + BertPreTokenizer + WordPiece pipeline.
     pub(crate) fn from_tokenizer(tok: &Tokenizer) -> Option<FastWordPiece> {
+        Self::build_from_tokenizer(tok, None)
+    }
+
+    /// Identify one bracketed special token whose matching flags require the
+    /// original tokenizer whenever that literal might occur. No trie is built here.
+    pub(crate) fn guarded_token(tok: &Tokenizer) -> Option<(u32, &str)> {
+        if tok.get_encode_special_tokens() || tok.get_post_processor().is_some() {
+            return None;
+        }
+        let added = tok.get_added_vocabulary().get_added_tokens_decoder();
+        Self::bert_pipeline(tok)?;
+        let mut guarded = added
+            .iter()
+            .filter(|(_, t)| t.normalized || t.single_word || t.lstrip || t.rstrip);
+        let (&id, token) = guarded.next()?;
+        if guarded.next().is_some() {
+            return None;
+        }
+        let name = token.content.strip_prefix('[')?.strip_suffix(']')?;
+        if !token.special || name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        Some((id, &token.content))
+    }
+
+    fn bert_pipeline(tok: &Tokenizer) -> Option<(&WordPiece, &BertNormalizer, Option<usize>)> {
         // Require the exact pipeline; anything else falls back to the crate.
         let ModelWrapper::WordPiece(model) = tok.get_model() else {
             return None;
@@ -147,19 +176,26 @@ impl FastWordPiece {
             return None;
         };
 
-        let vocab = tok.get_vocab(false);
-        let unk_id = vocab.get(&model.unk_token).copied();
+        Some((model, norm, fixed_length))
+    }
 
+    pub(crate) fn build_from_tokenizer(tok: &Tokenizer, skip_id: Option<u32>) -> Option<Self> {
+        let (model, norm, fixed_length) = Self::bert_pipeline(tok)?;
         // The crate matches added tokens with `normalized: false` against raw
         // text; the other flags change matching rules not implemented here.
         let mut added_tokens = Vec::new();
         for (id, t) in tok.get_added_tokens_decoder() {
+            if Some(id) == skip_id {
+                continue;
+            }
             if t.content.is_empty() || t.normalized || t.single_word || t.lstrip || t.rstrip {
                 return None;
             }
             added_tokens.push((t.content, id));
         }
 
+        let vocab = tok.get_vocab(false);
+        let unk_id = vocab.get(&model.unk_token).copied();
         Some(Self::assemble(
             &vocab,
             &model.continuing_subword_prefix,

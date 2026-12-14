@@ -3,3 +3,4 @@ mod fast_wordpiece;
 pub mod model;
 mod piece_table;
 mod trie;
+mod unigram_metadata;

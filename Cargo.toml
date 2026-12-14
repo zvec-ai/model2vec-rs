@@ -19,6 +19,8 @@ default      = ["onig", "hf-hub"]
 cli          = ["dep:clap"]
 hf-hub       = ["dep:hf-hub", "dep:ureq"]
 local-only   = []
+# Lazily accelerate eligible ASCII inputs for WordPiece models with one guarded special token.
+guarded-wordpiece = []
 onig         = ["tokenizers/onig",
                 "tokenizers/progressbar",
                 "tokenizers/esaxx_fast"]
